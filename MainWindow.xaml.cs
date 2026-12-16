@@ -28,6 +28,9 @@ public partial class MainWindow : Window
     private readonly RecentStopsService _recentStops = new();
     private readonly SettingsService _settingsService = new();
     private readonly DispatcherTimer _timer;
+    private readonly DispatcherTimer _staticDataTimer;
+    private static readonly TimeSpan StaticDataCheckInterval = TimeSpan.FromHours(3);
+    private static readonly TimeSpan StaticDataRetryInterval = TimeSpan.FromMinutes(10);
     private readonly Task _staticDataLoadTask;
     private readonly Forms.NotifyIcon _notifyIcon;
     private readonly ObservableCollection<string> _availableLines = new();
@@ -44,6 +47,7 @@ public partial class MainWindow : Window
     private IReadOnlyList<ArrivalInfo> _lastArrivals = Array.Empty<ArrivalInfo>();
     private List<string>? _pendingLineSelection;
     private bool _isExiting;
+    private bool _staticDataNeedsRecovery;
 
     private string? _scheduledFallbackStopId;
     private IReadOnlyList<ArrivalInfo> _scheduledFallback = Array.Empty<ArrivalInfo>();
@@ -59,6 +63,11 @@ public partial class MainWindow : Window
 
         _timer = new DispatcherTimer { Interval = RefreshInterval };
         _timer.Tick += async (_, _) => await RefreshArrivalsAsync();
+
+        _staticDataTimer = new DispatcherTimer { Interval = StaticDataCheckInterval };
+        _staticDataTimer.Tick += StaticDataTimer_Tick;
+        // Fired after any background reload (periodic check, unknown trip, manual refresh).
+        _staticData.DataReloaded += () => Dispatcher.BeginInvoke(UpdateStopNameHint);
 
         _notifyIcon = CreateNotifyIcon();
 
@@ -224,7 +233,10 @@ public partial class MainWindow : Window
         try
         {
             await _staticData.LoadAsync();
-            StatusTextBlock.Text = "Dati caricati. Digita il nome o il codice di una fermata e premi Monitora.";
+            StatusTextBlock.Text = _staticData.LastRefreshError is null
+                ? "Dati caricati. Digita il nome o il codice di una fermata e premi Monitora."
+                : $"Aggiornamento non riuscito, uso i dati del {_staticData.DataDate:dd/MM/yyyy}. Riprovo tra poco. Digita il nome o il codice di una fermata e premi Monitora.";
+            ScheduleNextStaticDataCheck();
             UpdateStopNameHint();
             UpdateSuggestions();
 
@@ -237,8 +249,40 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            StatusTextBlock.Text = $"Errore nel caricamento dei dati statici: {ex.Message}";
+            StatusTextBlock.Text = $"Errore nel caricamento dei dati statici: {ex.Message}. Riprovo tra poco.";
+            _staticDataNeedsRecovery = true;
+            ScheduleNextStaticDataCheck();
         }
+    }
+
+    /// <summary>
+    /// The app can stay in the tray for days, so the static feed is re-checked periodically (a cheap
+    /// conditional GET): every few hours normally, soon again after a failed attempt (e.g. no network yet).
+    /// </summary>
+    private void ScheduleNextStaticDataCheck()
+    {
+        _staticDataTimer.Interval = _staticData.LastRefreshError is null ? StaticDataCheckInterval : StaticDataRetryInterval;
+        _staticDataTimer.Start();
+    }
+
+    private async void StaticDataTimer_Tick(object? sender, EventArgs e)
+    {
+        _staticDataTimer.Stop();
+        try
+        {
+            await _staticData.RefreshAsync(force: true, reparseIfUnchanged: false);
+            if (_staticDataNeedsRecovery && _staticData.LastRefreshError is null)
+            {
+                _staticDataNeedsRecovery = false;
+                StatusTextBlock.Text = "Dati caricati. Digita il nome o il codice di una fermata e premi Monitora.";
+                UpdateSuggestions();
+            }
+        }
+        catch (Exception)
+        {
+            // Nothing cached and still offline: keep retrying, the status line already says what's wrong.
+        }
+        ScheduleNextStaticDataCheck();
     }
 
     private async void StartButton_Click(object sender, RoutedEventArgs e) => await StartMonitoringAsync();

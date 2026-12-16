@@ -19,11 +19,20 @@ public sealed record StopInfo(string Name, double Lat, double Lon);
 public sealed class GtfsStaticData
 {
     private const string StaticFeedUrl = "https://romamobilita.it/sites/default/files/rome_static_gtfs.zip";
-    private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(7);
+    // Short on purpose: when the cache is older the check is a conditional GET answered with an empty
+    // 304 if the agency hasn't republished, so it costs almost nothing.
+    private static readonly TimeSpan CacheLifetime = TimeSpan.FromHours(24);
+    // The realtime feed can mention trips the cached static feed doesn't know (the agency republished):
+    // at most this often, that triggers a forced check.
+    private static readonly TimeSpan UnknownTripRefreshCooldown = TimeSpan.FromHours(1);
 
     private readonly string _cacheFilePath;
     private readonly string _lastModifiedFilePath;
     private readonly HttpClient _httpClient;
+    private readonly SemaphoreSlim _loadLock = new(1, 1);
+    private bool _loaded;
+    private int _generation;
+    private long _lastUnknownTripRefreshTicks;
 
     private Dictionary<string, RouteInfo> _routes = new();
     private Dictionary<string, TripInfo> _trips = new();
@@ -53,37 +62,106 @@ public sealed class GtfsStaticData
         _lastModifiedFilePath = Path.Combine(cacheDir, "rome_static_gtfs.lastmodified");
     }
 
-    public async Task LoadAsync(bool forceRefresh = false, CancellationToken ct = default)
+    /// <summary>Raised (on a background thread) after a <see cref="RefreshAsync"/> reloaded the data and rebuilt the indexes.</summary>
+    public event Action? DataReloaded;
+
+    /// <summary>
+    /// Why the last download attempt failed, or null if it succeeded. When set, the data in use comes
+    /// from the older cached zip (see <see cref="DataDate"/>).
+    /// </summary>
+    public string? LastRefreshError { get; private set; }
+
+    /// <summary>Publication date of the feed in use (server Last-Modified if known, else when the cache file was written).</summary>
+    public DateTime? DataDate
     {
-        await EnsureCachedZipAsync(forceRefresh, ct);
+        get
+        {
+            if (TryReadLastModified() is { } lastModified) return lastModified.LocalDateTime;
+            return File.Exists(_cacheFilePath) ? File.GetLastWriteTime(_cacheFilePath) : null;
+        }
+    }
 
-        using var zip = ZipFile.OpenRead(_cacheFilePath);
+    /// <summary>Last time the server was successfully asked about (or sent) the feed.</summary>
+    public DateTime? LastCheckedAt => File.Exists(_cacheFilePath) ? File.GetLastWriteTime(_cacheFilePath) : null;
 
-        _routes = ParseCsvEntry<RouteInfo>(zip, "routes.txt", fields => fields.TryGetValue("route_id", out var id)
-            ? (id, new RouteInfo(
-                fields.GetValueOrDefault("route_short_name", ""),
-                fields.GetValueOrDefault("route_long_name", ""),
-                int.TryParse(fields.GetValueOrDefault("route_type", ""), out var routeType) ? routeType : -1))
-            : null);
+    public Task LoadAsync(bool forceRefresh = false, CancellationToken ct = default) =>
+        LoadCoreAsync(forceRefresh, reparseIfUnchanged: true, ct);
 
-        _trips = ParseCsvEntry<TripInfo>(zip, "trips.txt", fields => fields.TryGetValue("trip_id", out var id)
-            ? (id, new TripInfo(
-                fields.GetValueOrDefault("route_id", ""),
-                fields.GetValueOrDefault("trip_headsign", ""),
-                fields.GetValueOrDefault("service_id", "")))
-            : null);
+    /// <summary>
+    /// Asks the server whether the feed changed (cheap conditional GET) and, if so — or if
+    /// <paramref name="reparseIfUnchanged"/> — reloads everything and rebuilds the stop indexes.
+    /// Returns true if the in-memory data was reloaded.
+    /// </summary>
+    public async Task<bool> RefreshAsync(bool force, bool reparseIfUnchanged, CancellationToken ct = default)
+    {
+        if (!await LoadCoreAsync(force, reparseIfUnchanged, ct)) return false;
+        await Task.Run(BuildStopIndexes, ct);
+        DataReloaded?.Invoke();
+        return true;
+    }
 
-        _stops = ParseCsvEntry<StopInfo>(zip, "stops.txt", fields => fields.TryGetValue("stop_id", out var id)
-            ? (id, new StopInfo(
-                fields.GetValueOrDefault("stop_name", ""),
-                ParseCoordinate(fields.GetValueOrDefault("stop_lat", "")),
-                ParseCoordinate(fields.GetValueOrDefault("stop_lon", ""))))
-            : null);
+    private async Task<bool> LoadCoreAsync(bool forceRefresh, bool reparseIfUnchanged, CancellationToken ct)
+    {
+        await _loadLock.WaitAsync(ct);
+        try
+        {
+            var downloaded = false;
+            try
+            {
+                downloaded = await EnsureCachedZipAsync(forceRefresh, ct);
+                LastRefreshError = null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // No network (typical right after Windows boots) or server error: an old cache is
+                // still far better than nothing. Only fail if there is no cache at all.
+                if (!File.Exists(_cacheFilePath)) throw;
+                LastRefreshError = ex.Message;
+            }
 
-        _activeServiceDates = ParseActiveServiceDates(zip);
-        // Stale after a refresh; rebuilt by BuildStopIndexes.
-        _stopRouteTypes = new Dictionary<string, HashSet<int>>();
-        _routeStops = new Dictionary<string, List<StopSuggestion>>(StringComparer.OrdinalIgnoreCase);
+            if (!downloaded && !reparseIfUnchanged && _loaded) return false;
+
+            using var zip = ZipFile.OpenRead(_cacheFilePath);
+
+            // Parse into locals and swap at the end, so readers never see a half-loaded feed.
+            var routes = ParseCsvEntry<RouteInfo>(zip, "routes.txt", fields => fields.TryGetValue("route_id", out var id)
+                ? (id, new RouteInfo(
+                    fields.GetValueOrDefault("route_short_name", ""),
+                    fields.GetValueOrDefault("route_long_name", ""),
+                    int.TryParse(fields.GetValueOrDefault("route_type", ""), out var routeType) ? routeType : -1))
+                : null);
+
+            var trips = ParseCsvEntry<TripInfo>(zip, "trips.txt", fields => fields.TryGetValue("trip_id", out var id)
+                ? (id, new TripInfo(
+                    fields.GetValueOrDefault("route_id", ""),
+                    fields.GetValueOrDefault("trip_headsign", ""),
+                    fields.GetValueOrDefault("service_id", "")))
+                : null);
+
+            var stops = ParseCsvEntry<StopInfo>(zip, "stops.txt", fields => fields.TryGetValue("stop_id", out var id)
+                ? (id, new StopInfo(
+                    fields.GetValueOrDefault("stop_name", ""),
+                    ParseCoordinate(fields.GetValueOrDefault("stop_lat", "")),
+                    ParseCoordinate(fields.GetValueOrDefault("stop_lon", ""))))
+                : null);
+
+            var activeServiceDates = ParseActiveServiceDates(zip);
+
+            _routes = routes;
+            _trips = trips;
+            _stops = stops;
+            _activeServiceDates = activeServiceDates;
+            Interlocked.Increment(ref _generation);
+            // Stale after a refresh; rebuilt by BuildStopIndexes.
+            _stopRouteTypes = new Dictionary<string, HashSet<int>>();
+            _routeStops = new Dictionary<string, List<StopSuggestion>>(StringComparer.OrdinalIgnoreCase);
+            _loaded = true;
+            return true;
+        }
+        finally
+        {
+            _loadLock.Release();
+        }
     }
 
     /// <summary>
@@ -96,6 +174,17 @@ public sealed class GtfsStaticData
     public void BuildStopIndexes()
     {
         if (!File.Exists(_cacheFilePath)) return;
+
+        // Snapshot: a reload may swap the dictionaries while this multi-second scan is running.
+        var generation = _generation;
+        var trips = _trips;
+        var routes = _routes;
+        var stops = _stops;
+
+        string LabelOf(string routeId) =>
+            routes.TryGetValue(routeId, out var r)
+                ? (string.IsNullOrEmpty(r.ShortName) ? r.LongName : r.ShortName)
+                : routeId;
 
         using var zip = ZipFile.OpenRead(_cacheFilePath);
         var entry = zip.GetEntry("stop_times.txt");
@@ -122,8 +211,8 @@ public sealed class GtfsStaticData
             var maxIdx = Math.Max(tripIdx, stopIdx);
             if (fields.Count <= maxIdx) continue;
 
-            if (!_trips.TryGetValue(fields[tripIdx], out var trip)) continue;
-            if (!_routes.TryGetValue(trip.RouteId, out var route) || route.RouteType < 0) continue;
+            if (!trips.TryGetValue(fields[tripIdx], out var trip)) continue;
+            if (!routes.TryGetValue(trip.RouteId, out var route) || route.RouteType < 0) continue;
 
             var stopId = fields[stopIdx];
 
@@ -134,7 +223,7 @@ public sealed class GtfsStaticData
             }
             types.Add(route.RouteType);
 
-            var routeLabel = ResolveRouteLabel(trip.RouteId);
+            var routeLabel = LabelOf(trip.RouteId);
             if (!routeStopSequence.TryGetValue(routeLabel, out var stopsForRoute))
             {
                 stopsForRoute = new Dictionary<string, int>();
@@ -146,15 +235,19 @@ public sealed class GtfsStaticData
                 stopsForRoute[stopId] = sequence;
         }
 
-        _stopRouteTypes = modesIndex;
-        _routeStops = new Dictionary<string, List<StopSuggestion>>(StringComparer.OrdinalIgnoreCase);
+        var routeStops = new Dictionary<string, List<StopSuggestion>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (routeLabel, stopsForRoute) in routeStopSequence)
         {
-            _routeStops[routeLabel] = stopsForRoute
+            routeStops[routeLabel] = stopsForRoute
                 .OrderBy(kv => kv.Value)
-                .Select(kv => new StopSuggestion(kv.Key, _stops.TryGetValue(kv.Key, out var stop) ? stop.Name : ""))
+                .Select(kv => new StopSuggestion(kv.Key, stops.TryGetValue(kv.Key, out var stop) ? stop.Name : ""))
                 .ToList();
         }
+
+        // A reload happened during the scan: these indexes describe the old feed, drop them.
+        if (generation != _generation) return;
+        _stopRouteTypes = modesIndex;
+        _routeStops = routeStops;
     }
 
     /// <summary>Human-readable transport mode(s) for a stop (e.g. "Bus", "Metro/Bus"), once <see cref="BuildStopIndexes"/> has run.</summary>
@@ -283,7 +376,25 @@ public sealed class GtfsStaticData
             return (ResolveRouteLabel(routeId), trip.Headsign);
         }
 
+        // Realtime knows a trip the cached static feed doesn't: most likely the agency republished
+        // the GTFS. Check for a newer one (throttled, in the background).
+        if (_loaded && _trips.Count > 0) RequestRefreshForUnknownTrip();
+
         return (ResolveRouteLabel(fallbackRouteId), "");
+    }
+
+    private void RequestRefreshForUnknownTrip()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastUnknownTripRefreshTicks);
+        if (now - last < UnknownTripRefreshCooldown.Ticks) return;
+        if (Interlocked.CompareExchange(ref _lastUnknownTripRefreshTicks, now, last) != last) return;
+
+        _ = Task.Run(async () =>
+        {
+            try { await RefreshAsync(force: true, reparseIfUnchanged: false); }
+            catch (Exception) { /* best effort; the periodic check and the manual button remain */ }
+        });
     }
 
     private string ResolveRouteLabel(string routeId) =>
@@ -406,11 +517,12 @@ public sealed class GtfsStaticData
         return result;
     }
 
-    private async Task EnsureCachedZipAsync(bool forceRefresh, CancellationToken ct)
+    /// <summary>Returns true if a new copy of the feed was downloaded.</summary>
+    private async Task<bool> EnsureCachedZipAsync(bool forceRefresh, CancellationToken ct)
     {
         var cacheExists = File.Exists(_cacheFilePath);
         var isExpired = !cacheExists || DateTime.UtcNow - File.GetLastWriteTimeUtc(_cacheFilePath) > CacheLifetime;
-        if (!forceRefresh && !isExpired) return;
+        if (!forceRefresh && !isExpired) return false;
 
         // Ask the server whether the file actually changed before downloading 35+MB again: if the
         // agency hasn't republished the feed, this costs a near-empty round trip instead of a full
@@ -424,7 +536,7 @@ public sealed class GtfsStaticData
         if (response.StatusCode == System.Net.HttpStatusCode.NotModified)
         {
             File.SetLastWriteTimeUtc(_cacheFilePath, DateTime.UtcNow); // reset the freshness clock
-            return;
+            return false;
         }
 
         response.EnsureSuccessStatusCode();
@@ -441,6 +553,8 @@ public sealed class GtfsStaticData
             File.WriteAllText(_lastModifiedFilePath, newLastModified.ToString("R"));
         else if (File.Exists(_lastModifiedFilePath))
             File.Delete(_lastModifiedFilePath);
+
+        return true;
     }
 
     private DateTimeOffset? TryReadLastModified()

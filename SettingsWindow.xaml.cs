@@ -12,6 +12,20 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         _staticData = staticData;
         AutoStartCheckBox.IsChecked = AutoStartService.IsEnabled();
+        StatusTextBlock.Text = DescribeDataAge();
+    }
+
+    private string DescribeDataAge()
+    {
+        if (_staticData.DataDate is not { } date) return "Dati linee e fermate non ancora caricati.";
+
+        var text = $"Dati linee e fermate del {date:dd/MM/yyyy HH:mm}";
+        if (_staticData.LastCheckedAt is { } checkedAt)
+            text += $" (ultimo controllo: {checkedAt:dd/MM/yyyy HH:mm})";
+        text += ".";
+        if (_staticData.LastRefreshError is { } error)
+            text += $" Ultimo aggiornamento non riuscito: {error}";
+        return text;
     }
 
     private void AutoStartCheckBox_Changed(object sender, RoutedEventArgs e) =>
@@ -23,9 +37,11 @@ public partial class SettingsWindow : Window
         StatusTextBlock.Text = "Scaricamento dati linee e fermate in corso...";
         try
         {
-            await _staticData.LoadAsync(forceRefresh: true);
-            StatusTextBlock.Text = "Dati aggiornati.";
-            _ = Task.Run(_staticData.BuildStopIndexes); // rebuild in background; stale until it completes
+            // Reloads, rebuilds the stop indexes and notifies the main window.
+            await _staticData.RefreshAsync(force: true, reparseIfUnchanged: true);
+            StatusTextBlock.Text = _staticData.LastRefreshError is null
+                ? "Dati aggiornati. " + DescribeDataAge()
+                : DescribeDataAge();
         }
         catch (Exception ex)
         {
